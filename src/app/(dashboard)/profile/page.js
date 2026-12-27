@@ -1,10 +1,9 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ArrowUpRight,
   BriefcaseBusiness,
-  Building2,
   Check,
   FileText,
   GraduationCap,
@@ -19,6 +18,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
+import { useUser } from "@/components/auth/auth-provider";
+import { Entries, Field } from "@/components/profile/entries";
+import { db } from "@/lib/firebase";
+import { entriesError, toProfile } from "@/lib/profile.mjs";
 
 const MAX_CV_SIZE = 10 * 1024 * 1024;
 
@@ -39,15 +43,6 @@ function SectionHeading({ icon: Icon, title, description, action }) {
   );
 }
 
-function Field({ label, id, ...props }) {
-  return (
-    <label htmlFor={id} className="block min-w-0">
-      <span className="mb-1.5 block text-xs font-medium text-slate-400">{label}</span>
-      <Input id={id} className="h-10 rounded-lg border-slate-700 bg-slate-900/70 text-sm text-slate-200 placeholder:text-slate-500" {...props} />
-    </label>
-  );
-}
-
 function PreferenceSelect({ label, id, options, value, onChange }) {
   return (
     <label htmlFor={id} className="block min-w-0">
@@ -61,29 +56,33 @@ function PreferenceSelect({ label, id, options, value, onChange }) {
 }
 
 export default function ProfilePage() {
-  const [profile, setProfile] = useState({
-    fullName: "", email: "", phone: "", city: "", linkedin: "", portfolio: "",
-    summary: "", preferredLocation: "", category: "", employmentType: "", workplace: "",
-  });
-  const [skills, setSkills] = useState([]);
+  const user = useUser();
+  const [data, setData] = useState(null); // null until loaded, so blanks are never saved over stored data
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState(null);
+  const savingRef = useRef(false);
   const [skillInput, setSkillInput] = useState("");
-  const [experience, setExperience] = useState([]);
-  const [education, setEducation] = useState([]);
   const [cvName, setCvName] = useState("");
   const [cvError, setCvError] = useState("");
   const fileInput = useRef(null);
 
-  const completionFields = [
-    ...[profile.fullName, profile.email, profile.phone, profile.city, profile.linkedin, profile.portfolio],
-    profile.summary, skills.length > 0, experience.length > 0, education.length > 0,
-    cvName, profile.category, profile.preferredLocation, profile.employmentType, profile.workplace,
-  ];
-  const completedFields = completionFields.filter((value) => Boolean(value && (typeof value !== "string" || value.trim()))).length;
-  const completion = Math.round((completedFields / completionFields.length) * 100);
+  useEffect(() => {
+    let active = true;
+    getDoc(doc(db, "users", user.uid))
+      .then((snapshot) => active && setData(toProfile(snapshot.data(), { fullName: user.displayName, email: user.email })))
+      .catch(() => active && setLoadFailed(true));
+    return () => { active = false; };
+  }, [user, attempt]);
 
-  function updateProfile(field, value) {
-    setProfile((current) => ({ ...current, [field]: value }));
-  }
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
 
   function selectCv(event) {
     const file = event.target.files?.[0];
@@ -105,17 +104,67 @@ export default function ProfilePage() {
     setCvError("");
   }
 
+  if (loadFailed) return (
+    <div role="alert" className="space-y-3 p-8 text-sm text-rose-300">
+      <p>Could not load your profile. Check your connection and try again.</p>
+      <Button type="button" variant="outline" onClick={() => { setLoadFailed(false); setAttempt((n) => n + 1); }}>Retry</Button>
+    </div>
+  );
+  if (!data) return <p role="status" className="p-8 text-sm text-slate-400">Loading profile…</p>;
+
+  const profile = data;
+  const { skills, experience, education } = data;
+
+  const completionFields = [
+    profile.fullName, profile.email, profile.phone, profile.city, profile.linkedin, profile.portfolio,
+    profile.summary, profile.goals, skills.length > 0, experience.length > 0, education.length > 0,
+    profile.category, profile.preferredLocation, profile.employmentType, profile.workplace,
+  ];
+  const completedFields = completionFields.filter((value) => Boolean(value && (typeof value !== "string" || value.trim()))).length;
+  const completion = Math.round((completedFields / completionFields.length) * 100);
+
+  function updateProfile(field, value) {
+    setData((current) => ({ ...current, [field]: value }));
+    setDirty(true);
+    setMessage(null);
+  }
+
+  function addEntry(key) {
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    updateProfile(key, [{ id, startDate: "", endDate: "", current: false }, ...data[key]]);
+  }
+
   function addSkill(event) {
     event.preventDefault();
     const skill = skillInput.trim();
     if (!skill || skills.some((item) => item.toLowerCase() === skill.toLowerCase())) return;
-    setSkills((current) => [...current, skill]);
+    updateProfile("skills", [...skills, skill]);
     setSkillInput("");
   }
 
+  async function save() {
+    if (savingRef.current) return;
+    const problem = entriesError(data);
+    if (problem) return setMessage({ error: true, text: problem });
+    if (!navigator.onLine) return setMessage({ error: true, text: "You are offline. Reconnect and save again." });
+    savingRef.current = true;
+    setSaving(true);
+    setMessage(null);
+    try {
+      await setDoc(doc(db, "users", user.uid), { ...data, updatedAt: serverTimestamp() }, { merge: true });
+      setDirty(false);
+      setMessage({ text: "Profile saved." });
+    } catch (error) {
+      setMessage({ error: true, text: error.code === "permission-denied" ? "Permission denied. Check that the Firestore rules are deployed." : "Could not save. Please try again." });
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  }
+
   return (
-    <div className="min-h-screen bg-slate-900 px-4 py-8 sm:px-6 lg:px-8 lg:py-10">
-      <div className="mx-auto max-w-7xl">
+    <div className="min-h-screen bg-slate-900 px-4 pb-28 pt-8 sm:px-6 lg:px-8 lg:pt-10">
+      <fieldset disabled={saving} className="mx-auto block w-full min-w-0 max-w-7xl">
         <header className="mb-8 flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <p className="mb-2 text-sm font-medium text-slate-400">Your workspace</p>
@@ -169,38 +218,22 @@ export default function ProfilePage() {
               <CardContent className="p-5 sm:p-6">
                 <label htmlFor="summary" className="sr-only">Professional summary</label>
                 <textarea id="summary" rows={5} value={profile.summary} onChange={(event) => updateProfile("summary", event.target.value)} placeholder="Describe your professional background, strengths, and the kind of role you are looking for." className="w-full resize-y rounded-lg border border-slate-700 bg-slate-900/70 px-3.5 py-3 text-sm leading-6 text-slate-200 outline-none placeholder:text-slate-500 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-400/20" />
-                <p className="mt-2 text-xs text-slate-500">Share what you do well and what you want to do next.</p>
+                <label htmlFor="goals" className="mb-1.5 mt-4 block text-xs font-medium text-slate-400">Career goals</label>
+                <textarea id="goals" rows={3} value={profile.goals} onChange={(event) => updateProfile("goals", event.target.value)} placeholder="Where do you want to go next?" className="w-full resize-y rounded-lg border border-slate-700 bg-slate-900/70 px-3.5 py-3 text-sm leading-6 text-slate-200 outline-none placeholder:text-slate-500 focus:border-indigo-400 focus:ring-2 focus:ring-indigo-400/20" />
               </CardContent>
             </Card>
 
             <Card className="rounded-2xl border border-slate-700 bg-slate-800 py-0 shadow-sm ring-0">
-              <SectionHeading icon={BriefcaseBusiness} title="Work experience" description="Demo entries are temporary and will not be saved." action={<Button type="button" size="sm" variant="outline" className="border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700" onClick={() => setExperience((items) => [...items, { title: "Demo experience", company: "Temporary entry", period: "Not persisted", description: "This is a temporary demo entry and will not be saved." }])}><Plus /> <span className="hidden sm:inline">Add experience</span></Button>} />
+              <SectionHeading icon={BriefcaseBusiness} title="Work experience" description="Changes are stored when you save your profile." action={<Button type="button" size="sm" variant="outline" className="border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700" onClick={() => addEntry("experience")}><Plus /> <span className="hidden sm:inline">Add experience</span></Button>} />
               <CardContent className="divide-y divide-slate-700/70 px-5 sm:px-6">
-                {experience.length === 0 ? <p className="py-5 text-sm text-slate-500">No experience added yet. Use Add experience to preview a temporary demo entry.</p> : experience.map((item, index) => <article key={`${item.company}-${index}`} className="py-5 first:pt-5 last:pb-5">
-                  <div className="flex items-start gap-3">
-                    <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-slate-700/70 text-slate-400"><Building2 aria-hidden="true" className="size-4" /></span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
-                        <div><h3 className="text-sm font-semibold text-slate-100">{item.title}</h3><p className="mt-0.5 text-sm text-slate-300">{item.company}</p></div>
-                        <span className="text-xs text-slate-500">{item.period}</span>
-                      </div>
-                      <p className="mt-3 text-sm leading-6 text-slate-400">{item.description}</p>
-                    </div>
-                  </div>
-                </article>)}
+                <Entries items={experience} onChange={(items) => updateProfile("experience", items)} fields={[["title", "Job title"], ["company", "Company"], ["description", "Responsibilities and achievements"]]} ongoing="I currently work here" empty="No experience added yet." />
               </CardContent>
             </Card>
 
             <Card className="rounded-2xl border border-slate-700 bg-slate-800 py-0 shadow-sm ring-0">
-              <SectionHeading icon={GraduationCap} title="Education" description="Demo entries are temporary and will not be saved." action={<Button type="button" size="sm" variant="outline" className="border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700" onClick={() => setEducation((items) => [...items, { institution: "Demo education", qualification: "Temporary entry", dates: "Not persisted" }])}><Plus /> <span className="hidden sm:inline">Add education</span></Button>} />
+              <SectionHeading icon={GraduationCap} title="Education" description="Changes are stored when you save your profile." action={<Button type="button" size="sm" variant="outline" className="border-slate-600 bg-slate-800 text-slate-200 hover:bg-slate-700" onClick={() => addEntry("education")}><Plus /> <span className="hidden sm:inline">Add education</span></Button>} />
               <CardContent className="divide-y divide-slate-700/70 px-5 sm:px-6">
-                {education.length === 0 ? <p className="py-5 text-sm text-slate-500">No education added yet. Use Add education to preview a temporary demo entry.</p> : education.map((item, index) => <article key={`${item.institution}-${index}`} className="flex gap-3 py-4 first:pt-5 last:pb-5">
-                  <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-slate-700/70 text-slate-400"><GraduationCap aria-hidden="true" className="size-4" /></span>
-                  <div className="flex min-w-0 flex-1 flex-wrap items-start justify-between gap-x-4 gap-y-1">
-                    <div><h3 className="text-sm font-semibold text-slate-100">{item.institution}</h3><p className="mt-0.5 text-sm text-slate-400">{item.qualification}</p></div>
-                    <span className="text-xs text-slate-500">{item.dates}</span>
-                  </div>
-                </article>)}
+                <Entries items={education} onChange={(items) => updateProfile("education", items)} fields={[["institution", "Institution"], ["qualification", "Qualification"], ["field", "Field of study"]]} ongoing="I currently study here" empty="No education added yet." />
               </CardContent>
             </Card>
           </div>
@@ -210,7 +243,7 @@ export default function ProfilePage() {
               <SectionHeading icon={Sparkles} title="Skills" description="Help us understand your strengths." />
               <CardContent className="p-5 sm:p-6">
                 <div className="flex flex-wrap gap-2">
-                  {skills.map((skill) => <Badge key={skill} variant="outline" className="h-7 gap-1.5 rounded-full border-slate-600 bg-slate-700/50 px-2.5 text-xs font-medium text-slate-200">{skill}<button type="button" aria-label={`Remove ${skill}`} onClick={() => setSkills((current) => current.filter((item) => item !== skill))} className="rounded-full text-slate-500 transition hover:text-slate-200"><X className="size-3" /></button></Badge>)}
+                  {skills.map((skill) => <Badge key={skill} variant="outline" className="h-7 gap-1.5 rounded-full border-slate-600 bg-slate-700/50 px-2.5 text-xs font-medium text-slate-200">{skill}<button type="button" aria-label={`Remove ${skill}`} onClick={() => updateProfile("skills", skills.filter((item) => item !== skill))} className="rounded-full text-slate-500 transition hover:text-slate-200"><X className="size-3" /></button></Badge>)}
                 </div>
                 {skills.length === 0 ? <p className="text-sm text-slate-500">Add skills that reflect your experience and strengths.</p> : null}
                 <form onSubmit={addSkill} className="mt-4 flex gap-2">
@@ -256,7 +289,11 @@ export default function ProfilePage() {
             </div>
           </div>
         </div>
-      </div>
+        <div className="fixed inset-x-0 bottom-0 z-30 flex md:left-64 flex-wrap items-center justify-between gap-3 border-t border-slate-700 bg-slate-800 px-4 py-3 sm:px-8">
+          <p role="status" className={`text-sm ${message?.error ? "text-rose-300" : "text-slate-400"}`}>{message?.text ?? (dirty ? "Unsaved changes" : "")}</p>
+          <Button type="button" onClick={save} disabled={!dirty || saving}>{saving ? "Saving…" : "Save profile"}</Button>
+        </div>
+      </fieldset>
     </div>
   );
 }

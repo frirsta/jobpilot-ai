@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:rules": "npx -y firebase-tools@14.27.0 emulators:exec --only firestore --project demo-jobpilot \"node --test tests/firestore.rules.test.mjs\""
+    "test:rules": "npx -y firebase-tools@14.27.0 emulators:exec --only firestore --project demo-jobpilot \"node --test tests/firestore.rules.test.mjs\"",
+    "test": "node --test tests/profile.test.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
